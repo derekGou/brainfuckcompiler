@@ -5,6 +5,8 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <expected>
+#include <charconv>
 
 enum class Kind { left, right, inc, dec, out, in, start, end, eof, comment };
 
@@ -17,7 +19,11 @@ struct Token {
   int line, col;
 };
 
+enum class Action { compile, help, version };
+
 struct Options {
+  Action action = Action::compile;
+
   std::string inputFile = "";
   std::string outputFile = "";
 
@@ -46,205 +52,196 @@ void version(){
 
 }
 
-int main(int argc, char* argv[]) {
-  if (argc >= 2){
-    Options compileOptions;
-    for (int i = 1; i < argc; i++){
-      std::string arg = argv[i];
-      if (arg.length() > 1 && arg[0] == '-'){
-          switch (arg[1]){
-            case '-': {
-              std::string flag_name = arg.substr(2);
-              if (flag_name.empty()){
-                std::cerr << "tw: error: unknown option \'--\'" << std::endl;
-                return 1;
-              } else if (flag_name == "save-temps"){
-                compileOptions.saveTemps = true;
-              } else if (flag_name == "dynamic-tape"){
-                compileOptions.dynamicTape = true;
-              } else if (flag_name == "bounds-check"){
-                compileOptions.boundsCheck = true;
-              } else if (flag_name == "verbose"){
-                compileOptions.verbose = true;
-              } else if (flag_name == "help"){
-                help();
-                return 0;
-              } else if (flag_name == "version"){
-                version();
-                return 0;
-              } else {
-                auto eq = flag_name.find('=');
-                std::string name = flag_name.substr(0, eq);
-                std::string value = eq == std::string::npos ? "" : flag_name.substr(eq + 1);
-                if (name == "emit"){
-                  if (value.empty()){
-                    std::cerr << "tw: error: missing value for \'--emit\'" << std::endl;
-                    return 1;
-                  }
-                  for (const auto part : std::views::split(value, ',')) {
-                    std::string_view word(part.begin(), part.end());
-                    if (word == "tokens"){
-                      compileOptions.emit_tokens = true;
-                    } else if (word == "ast"){
-                      compileOptions.emit_ast = true;
-                    } else if (word == "asm"){
-                      compileOptions.emit_asm = true;
+std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
+  Options opts;
+  for (int i = 1; i < argc; i++){
+    std::string arg = argv[i];
+    if (arg.length() > 1 && arg[0] == '-'){
+        switch (arg[1]){
+          case '-': {
+            std::string flag_name = arg.substr(2);
+            if (flag_name.empty()){
+              return std::unexpected("unknown option \'--\'");
+            } else if (flag_name == "save-temps"){
+              opts.saveTemps = true;
+            } else if (flag_name == "dynamic-tape"){
+              opts.dynamicTape = true;
+            } else if (flag_name == "bounds-check"){
+              opts.boundsCheck = true;
+            } else if (flag_name == "verbose"){
+              opts.verbose = true;
+            } else if (flag_name == "help"){
+              opts.action = Action::help;
+              return opts;
+            } else if (flag_name == "version"){
+              opts.action = Action::version;
+              return opts;
+            } else {
+              auto eq = flag_name.find('=');
+              std::string name = flag_name.substr(0, eq);
+              std::string value = eq == std::string::npos ? "" : flag_name.substr(eq + 1);
+              if (name == "emit"){
+                if (value.empty()){
+                  return std::unexpected("missing value for \'--emit\'");
+                }
+                for (const auto part : std::views::split(value, ',')) {
+                  std::string_view word(part.begin(), part.end());
+                  if (word == "tokens"){
+                    opts.emit_tokens = true;
+                  } else if (word == "ast"){
+                    opts.emit_ast = true;
+                  } else if (word == "asm"){
+                    opts.emit_asm = true;
+                  } else {
+                    if (word.empty()){
+                      return std::unexpected("empty value in \'--emit\' list");
                     } else {
-                      if (word.empty()){
-                        std::cerr << "tw: error: empty value in \'--emit\' list" << std::endl;
-                      } else {
-                        std::cerr << "tw: error: invalid value \'" << word << "\' for \'--emit\' (expected tokens, ast or asm)" << std::endl;
-                      }
-                      return 1;
+                      return std::unexpected("invalid value \'" + std::string(word) + "\' for \'--emit\' (expected tokens, ast or asm)");
                     }
                   }
-                } else if (name == "tape-size"){
-                  if (value.empty()){
-                    std::cerr << "tw: error: missing value for \'--tape-size\'" << std::endl;
-                    return 1;
-                  } else {
-                    try {
-                      size_t pos = 0;
-                      int size = std::stoi(value, &pos);
-                      if (pos != value.size() || size <= 0){
-                        throw std::invalid_argument("bad tape size");
-                      }
-                      compileOptions.tapeSize = size;
-                    } catch (const std::exception&) {
-                      std::cerr << "tw: error: invalid value \'" << value << "\' for \'--tape-size\'" << std::endl;
-                      return 1;
-                    }
-                  }
-                } else if (name == "cell-size"){
-                  if (value.empty()){
-                    std::cerr << "tw: error: missing value for \'--cell-size\'" << std::endl;
-                    return 1;
-                  } else {
-                    try {
-                      size_t pos = 0;
-                      int bits = std::stoi(value, &pos);
-                      if (pos != value.size() || (bits != 8 && bits != 16 && bits != 32)){
-                        throw std::invalid_argument("\'--cell-size\' must be 8, 16 or 32");
-                      }
-                      compileOptions.cellBits = bits;
-                    } catch (const std::exception&) {
-                      std::cerr << "tw: error: \'--cell-size\' must be 8, 16 or 32" << std::endl;
-                      return 1;
-                    }
-                  }
-                } else if (name == "eof"){
-                  if (value.empty()){
-                    std::cerr << "tw: error: missing value for \'--eof\'" << std::endl;
-                    return 1;
-                  } else {
-                    if (value == "0"){
-                      compileOptions.eof = Eof::Zero;
-                    } else if (value == "-1"){
-                      compileOptions.eof = Eof::MinusOne;
-                    } else if (value == "unchanged"){
-                      compileOptions.eof = Eof::Unchanged;
-                    } else {
-                      std::cerr << "tw: error: invalid value \'" << value << "\' for \'--eof\' (expected 0, -1 or unchanged)" << std::endl;
-                      return 1;
-                    }
-                  }
+                }
+              } else if (name == "tape-size"){
+                if (value.empty()){
+                  return std::unexpected("missing value for \'--tape-size\'");
                 } else {
-                  std::cerr << "tw: error: unknown option \'--" << flag_name << "\'" << std::endl;
-                  return 1;
-                }
-              }
-              break;
-            }
-            case 'o': {
-              if (compileOptions.outputFile.empty()){
-                std::string next_arg = "";
-                if (arg.length() == 2){
-                  if (i + 1 >= argc){
-                    std::cerr << "tw: error: missing filename after '-o'" << std::endl;
-                    return 1;
+                  int size;
+                  auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
+                  if (ec != std::errc{} || ptr != value.data() + value.size() || size <= 0){
+                    return std::unexpected("invalid value \'" + value + "\' for \'tape-size\'");
                   }
-                  i += 1;
-                  next_arg = argv[i];
+                  opts.tapeSize = size;
+                }
+              } else if (name == "cell-size"){
+                if (value.empty()){
+                  return std::unexpected("missing value for \'--cell-size\'");
                 } else {
-                  next_arg = arg.substr(2);
+                  if (value.empty()){
+                    return std::unexpected("missing value for '--cell-size'");
+                  }
+                  int bits = 0;
+                  auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), bits);
+                  if (ec != std::errc{} || ptr != value.data() + value.size()
+                      || (bits != 8 && bits != 16 && bits != 32)){
+                    return std::unexpected("'--cell-size' must be 8, 16 or 32");
+                  }
+                  opts.cellBits = bits;
                 }
-                if (next_arg.empty()){
-                  std::cerr << "tw: error: missing filename after '-o'" << std::endl;
-                  return 1;
+              } else if (name == "eof"){
+                if (value.empty()){
+                  return std::unexpected("missing value for \'--eof\'");
+                } else {
+                  if (value == "0"){
+                    opts.eof = Eof::Zero;
+                  } else if (value == "-1"){
+                    opts.eof = Eof::MinusOne;
+                  } else if (value == "unchanged"){
+                    opts.eof = Eof::Unchanged;
+                  } else {
+                    return std::unexpected("invalid value \'" + value + "\' for \'--eof\' (expected 0, -1 or unchanged)");
+                  }
                 }
-                compileOptions.outputFile = next_arg;
               } else {
-                std::cerr << "tw: error: output filename specified twice" << std::endl;
-                return 1;
+                return std::unexpected("unknown option \'--" + flag_name + "\'");
               }
-              break;
             }
-            case 'S':
-              if (arg.length() != 2){ 
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              };
-              compileOptions.stop = Stage::codegen;
-              break;
-            case 'c':
-              if (arg.length() != 2){ 
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              };
-              compileOptions.stop = Stage::assembler;
-              break;
-            case 'O':
-              if (arg.length() != 3){ 
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              };
-              if (arg[2] == '0'){
-                compileOptions.optlevel = 0;
-              } else if (arg[2] == '1'){
-                compileOptions.optlevel = 1;
-              } else {
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              }
-              break;
-            case 'v':
-              if (arg.length() != 2){ 
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              };
-              compileOptions.verbose = true;
-              break;
-            case 'h':
-              if (arg.length() != 2){ 
-                std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-                return 1;
-              };
-              help();
-              return 0;
-            default:
-              std::cerr << "tw: error: unknown option \'" << arg << "\'" << std::endl;
-              return 1;
+            break;
           }
+          case 'o': {
+            if (opts.outputFile.empty()){
+              std::string next_arg = "";
+              if (arg.length() == 2){
+                if (i + 1 >= argc){
+                  return std::unexpected("missing filename after '-o'");
+                }
+                i += 1;
+                next_arg = argv[i];
+              } else {
+                next_arg = arg.substr(2);
+              }
+              if (next_arg.empty()){
+                return std::unexpected("missing filename after '-o'");
+              }
+              opts.outputFile = next_arg;
+            } else {
+              return std::unexpected("output filename specified twice");
+            }
+            break;
+          }
+          case 'S':
+            if (arg.length() != 2){ 
+              return std::unexpected("unknown option \'" + arg + "\'");
+            };
+            opts.stop = Stage::codegen;
+            break;
+          case 'c':
+            if (arg.length() != 2){ 
+              return std::unexpected("unknown option \'" + arg + "\'");
+            };
+            opts.stop = Stage::assembler;
+            break;
+          case 'O':
+            if (arg.length() != 3){ 
+              return std::unexpected("unknown option \'" + arg + "\'");
+            };
+            if (arg[2] == '0'){
+              opts.optlevel = 0;
+            } else if (arg[2] == '1'){
+              opts.optlevel = 1;
+            } else {
+              return std::unexpected("unknown option \'" + arg + "\'");
+            }
+            break;
+          case 'v':
+            if (arg.length() != 2){ 
+              return std::unexpected("unknown option \'" + arg + "\'");
+            };
+            opts.verbose = true;
+            break;
+          case 'h':
+            if (arg.length() != 2){ 
+              return std::unexpected("unknown option \'" + arg + "\'");
+            } else {
+              opts.action = Action::help;
+              return opts;
+            }
+          default:
+            return std::unexpected("unknown option \'" + arg + "\'");
+        }
+    } else {
+      if (arg.empty()){
+        return std::unexpected("empty input filename");
+      }
+      if (opts.inputFile.empty()){
+        opts.inputFile = arg;
       } else {
-        if (arg.empty()){
-          std::cerr << "tw: error: empty input filename" << std::endl;
-          return 1;
-        }
-        if (compileOptions.inputFile.empty()){
-          if (arg != "-" && !arg.ends_with(".bf") && !arg.ends_with(".b")){
-            std::cerr << "tw: warning: \'" << arg << "\' does not have a \'.bf\' or \'.b\' extension" << std::endl;
-          } 
-          compileOptions.inputFile = arg;
-        } else {
-          std::cerr << "tw: error: multiple input files (\'" << compileOptions.inputFile << "\', \'" << arg << "\')" << std::endl;
-          return 1;
-        }
+        return std::unexpected("multiple input files (\'" + opts.inputFile + "\', \'" + arg + "\')");
       }
     }
-    // post-loop
-  } else {
-    std::cerr << "tw: error: no input file" << std::endl;
+  }
+  if (opts.inputFile == opts.outputFile){
+    return std::unexpected("output file \'" + opts.outputFile + "\' is the input file");
+  }
+  if (opts.inputFile.empty()){
+    return std::unexpected("no input file");
+  }
+  return opts;
+}
+
+int main(int argc, char* argv[]) {
+  auto opts = parseArgs(argc, argv);
+  if (!opts){
+    std::cerr << "tw: error: " << opts.error() << '\n';
     return 1;
   }
+  switch (opts->action){
+    case Action::help:      help();     return 0;
+    case Action::version:   version();  return 0;
+    case Action::compile:   break;
+  }
+
+  if (opts->inputFile != "-" && !opts->inputFile.ends_with(".bf") && !opts->inputFile.ends_with(".b")){
+    std::cerr << "tw: warning: \'" << opts->inputFile << "\' does not have a \'.bf\' or \'.b\' extension" << std::endl;
+  }
+
   return 0;
 }
