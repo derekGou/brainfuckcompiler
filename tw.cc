@@ -1,12 +1,13 @@
 #include <string>
 #include <string_view>
 #include <ranges>
-#include <algorithm>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
-#include <stdexcept>
 #include <expected>
 #include <charconv>
+
+namespace fs = std::filesystem;
 
 enum class Kind { left, right, inc, dec, out, in, start, end, eof, comment };
 
@@ -61,7 +62,7 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
           case '-': {
             std::string flag_name = arg.substr(2);
             if (flag_name.empty()){
-              return std::unexpected("unknown option \'--\'");
+              return std::unexpected("unknown option '--'");
             } else if (flag_name == "save-temps"){
               opts.saveTemps = true;
             } else if (flag_name == "dynamic-tape"){
@@ -82,7 +83,7 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
               std::string value = eq == std::string::npos ? "" : flag_name.substr(eq + 1);
               if (name == "emit"){
                 if (value.empty()){
-                  return std::unexpected("missing value for \'--emit\'");
+                  return std::unexpected("missing value for '--emit'");
                 }
                 for (const auto part : std::views::split(value, ',')) {
                   std::string_view word(part.begin(), part.end());
@@ -94,26 +95,26 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
                     opts.emit_asm = true;
                   } else {
                     if (word.empty()){
-                      return std::unexpected("empty value in \'--emit\' list");
+                      return std::unexpected("empty value in '--emit' list");
                     } else {
-                      return std::unexpected("invalid value \'" + std::string(word) + "\' for \'--emit\' (expected tokens, ast or asm)");
+                      return std::unexpected("invalid value '" + std::string(word) + "' for '--emit' (expected tokens, ast or asm)");
                     }
                   }
                 }
               } else if (name == "tape-size"){
                 if (value.empty()){
-                  return std::unexpected("missing value for \'--tape-size\'");
+                  return std::unexpected("missing value for '--tape-size'");
                 } else {
                   int size;
                   auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), size);
                   if (ec != std::errc{} || ptr != value.data() + value.size() || size <= 0){
-                    return std::unexpected("invalid value \'" + value + "\' for \'tape-size\'");
+                    return std::unexpected("invalid value '" + value + "' for 'tape-size'");
                   }
                   opts.tapeSize = size;
                 }
               } else if (name == "cell-size"){
                 if (value.empty()){
-                  return std::unexpected("missing value for \'--cell-size\'");
+                  return std::unexpected("missing value for '--cell-size'");
                 } else {
                   if (value.empty()){
                     return std::unexpected("missing value for '--cell-size'");
@@ -128,7 +129,7 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
                 }
               } else if (name == "eof"){
                 if (value.empty()){
-                  return std::unexpected("missing value for \'--eof\'");
+                  return std::unexpected("missing value for '--eof'");
                 } else {
                   if (value == "0"){
                     opts.eof = Eof::Zero;
@@ -137,11 +138,11 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
                   } else if (value == "unchanged"){
                     opts.eof = Eof::Unchanged;
                   } else {
-                    return std::unexpected("invalid value \'" + value + "\' for \'--eof\' (expected 0, -1 or unchanged)");
+                    return std::unexpected("invalid value '" + value + "' for '--eof' (expected 0, -1 or unchanged)");
                   }
                 }
               } else {
-                return std::unexpected("unknown option \'--" + flag_name + "\'");
+                return std::unexpected("unknown option '--" + flag_name + "'");
               }
             }
             break;
@@ -169,43 +170,43 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
           }
           case 'S':
             if (arg.length() != 2){ 
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             };
             opts.stop = Stage::codegen;
             break;
           case 'c':
             if (arg.length() != 2){ 
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             };
             opts.stop = Stage::assembler;
             break;
           case 'O':
             if (arg.length() != 3){ 
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             };
             if (arg[2] == '0'){
               opts.optlevel = 0;
             } else if (arg[2] == '1'){
               opts.optlevel = 1;
             } else {
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             }
             break;
           case 'v':
             if (arg.length() != 2){ 
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             };
             opts.verbose = true;
             break;
           case 'h':
             if (arg.length() != 2){ 
-              return std::unexpected("unknown option \'" + arg + "\'");
+              return std::unexpected("unknown option '" + arg + "'");
             } else {
               opts.action = Action::help;
               return opts;
             }
           default:
-            return std::unexpected("unknown option \'" + arg + "\'");
+            return std::unexpected("unknown option '" + arg + "'");
         }
     } else {
       if (arg.empty()){
@@ -214,17 +215,25 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]){
       if (opts.inputFile.empty()){
         opts.inputFile = arg;
       } else {
-        return std::unexpected("multiple input files (\'" + opts.inputFile + "\', \'" + arg + "\')");
+        return std::unexpected("multiple input files ('" + opts.inputFile + "', '" + arg + "')");
       }
     }
   }
   if (opts.inputFile == opts.outputFile){
-    return std::unexpected("output file \'" + opts.outputFile + "\' is the input file");
+    return std::unexpected("output file '" + opts.outputFile + "' is the input file");
   }
   if (opts.inputFile.empty()){
     return std::unexpected("no input file");
   }
   return opts;
+}
+
+std::string readFile(const std::string& path){
+  std::ifstream file(path, std::ios::binary);
+  if (!file){
+    throw std::runtime_error("Could not open file: " + path);
+  }
+  return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
 int main(int argc, char* argv[]) {
@@ -240,7 +249,41 @@ int main(int argc, char* argv[]) {
   }
 
   if (opts->inputFile != "-" && !opts->inputFile.ends_with(".bf") && !opts->inputFile.ends_with(".b")){
-    std::cerr << "tw: warning: \'" << opts->inputFile << "\' does not have a \'.bf\' or \'.b\' extension" << std::endl;
+    std::cerr << "tw: warning: '" << opts->inputFile << "' does not have a '.bf' or '.b' extension" << std::endl;
+  }
+
+  std::string code;
+  std::string path = opts->inputFile;
+
+  if (path != "-"){
+    std::error_code file_error;
+
+    if (!fs::exists(path, file_error)){
+      std::cerr << "cannot open '" << path << "': no such file" << '\n';
+      return 1;
+    }
+
+    if (fs::is_directory(path, file_error)){
+      std::cerr << "'" << path << "' is a directory" << '\n';
+      return 1;
+    }
+
+    try {
+      code = readFile(path);
+    } catch (const std::exception&){
+      std::cerr << "cannot open '" << path << "'" << '\n';
+      return 1;
+    }
+  } else {
+    code = std::string(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+  }
+
+  if (!opts->outputFile.empty()){
+    std::ofstream out(opts->outputFile, std::ios::binary);
+    if (!out){
+      std::cerr << "cannot write '" << opts->outputFile << "'" << '\n';
+      return 1;
+    }
   }
 
   return 0;
