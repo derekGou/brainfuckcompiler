@@ -9,14 +9,15 @@
 
 namespace fs = std::filesystem;
 
-enum class Kind { left, right, inc, dec, out, in, start, end, eof, comment };
+enum class Kind { right, left, inc, dec, out, in, start, end, eof };
 
-enum class Stage { scan, parse, codegen, assembler, linker };
+enum class Stage { scan, parse, optimization, analysis, codegen, assembler, linker };
 
 enum class Eof : int { MinusOne = -1, Zero = 0, Unchanged = 1 };
 
 struct Token {
   Kind kind;
+  int count = 1;
   int line, col;
 };
 
@@ -44,6 +45,10 @@ struct Options {
   bool saveTemps = false;
   Eof eof = Eof::Unchanged;
 };
+
+void compileError(std::string file, int line, int col, std::string msg){
+  std::cerr << file << ':' << line << ':' << col << ": error: " << msg;
+}
 
 void help(){
 
@@ -236,6 +241,122 @@ std::string readFile(const std::string& path){
   return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
+std::vector<Token> scan(const std::string code){
+  std::vector<Token> tokens;
+  int line = 1;
+  int col = 1;
+  for (int i = 0; i < code.length(); i++){
+    Token token;
+    token.line = line;
+    token.col = col;
+    switch (code[i]){
+      case '>':
+        token.kind = Kind::right;
+        break;
+      case '<':
+        token.kind = Kind::left;
+        break;
+      case '+':
+        token.kind = Kind::inc;
+        break;
+      case '-':
+        token.kind = Kind::dec;
+        break;
+      case '.':
+        token.kind = Kind::out;
+        break;
+      case ',':
+        token.kind = Kind::in;
+        break;
+      case '[':
+        token.kind = Kind::start;
+        break;
+      case ']':
+        token.kind = Kind::end;
+        break;
+      case '\n':
+        line += 1;
+        col = 1;
+        continue;
+      default:
+        col += 1;
+        continue;
+    }
+    tokens.push_back(token);
+  }
+  Token eof_token;
+  eof_token.line = line;
+  eof_token.col = col;
+  eof_token.kind = Kind::eof;
+  tokens.push_back(eof_token);
+  return tokens;
+}
+
+struct parseMessage {
+  bool res;
+  int line, col;
+  std::string msg;
+};
+
+parseMessage parse(std::vector<Token> code){
+  parseMessage msg;
+  int brackets = 0;
+  for (int i = 0; i < code.size(); i++){
+    if (code[i].kind == Kind::start){
+      brackets += 1;
+    } else if (code[i].kind == Kind::end){
+      brackets -= 1;
+      if (brackets < 0){
+        msg.res = false;
+        msg.line = code[i].line;
+        msg.col = code[i].col;
+        msg.msg = "unmatched ']'";
+        return msg;
+      }
+    }
+  }
+  if (brackets == 0){
+    msg.res = true;
+    return msg;
+  } else {
+    msg.res = false;
+    int bracket = 0;
+    for (int i = 0; i < code.size(); i++){
+      if (code[i].kind == Kind::start){
+        bracket += 1;
+        if (bracket == brackets){
+          msg.res = false;
+          msg.line = code[i].line;
+          msg.col = code[i].col;
+          msg.msg = "unmatched '['";
+          return msg;
+        }
+      } else if (code[i].kind == Kind::end){
+        bracket -= 1;
+      }
+    }
+  }
+}
+
+std::vector<Token> optimize(std::vector<Token> code){
+  Token prev = code[0];
+  int count = 1;
+  std::vector<Token> tokens;
+  for (int i = 1; i < code.size(); i++){
+    if (code[i].kind == prev.kind){
+      count += 1;
+    } else {
+      prev.count = count;
+      tokens.push_back(prev);
+      prev = code[i];
+      count = 1;
+    }
+  }
+  prev.count = count;
+  tokens.push_back(prev);
+  return tokens;
+}
+
 int main(int argc, char* argv[]) {
   auto opts = parseArgs(argc, argv);
   if (!opts){
@@ -284,6 +405,18 @@ int main(int argc, char* argv[]) {
       std::cerr << "cannot write '" << opts->outputFile << "'" << '\n';
       return 1;
     }
+  }
+
+  std::vector<Token> tokens = scan(code);
+
+  parseMessage parsed = parse(tokens);
+  if (!parsed.res){
+    compileError(opts->inputFile, parsed.line, parsed.col, parsed.msg);
+    return 1;
+  }
+
+  if (opts->optlevel == 1){
+    tokens = optimize(tokens);
   }
 
   return 0;
