@@ -44,7 +44,7 @@ struct Options {
   int tapeSize = 30000;
   int cellBits = 8;
   bool dynamicTape = false;
-  bool boundsCheck = true;
+  bool boundsCheck = false;
 
   int optlevel = 1;
   bool verbose = false;
@@ -620,6 +620,16 @@ int main(int argc, char* argv[]) {
     tokens = optimize(tokens);
     parse(tokens);
   }
+
+  std::ostringstream oss;
+  codegen(oss, tokens, *opts);
+
+  std::string stem = (path == "-") ? "a" : fs::path(path).stem().string();
+  const std::string& out = opts->outputFile;
+
+  std::string asmFile = (opts->stop == Stage::codegen && !out.empty()) ? out : stem + ".s";
+  std::string objFile = (opts->stop == Stage::assembler && !out.empty()) ? out : stem + ".obj";
+  std::string exeFile = (opts->stop == Stage::linker && !out.empty()) ? out : "a.exe";
 
   return 0;
 }
