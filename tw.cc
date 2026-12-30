@@ -9,6 +9,7 @@
 #include <charconv>
 #include <vector>
 #include <stdexcept>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
