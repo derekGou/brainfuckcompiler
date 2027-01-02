@@ -10,10 +10,11 @@
 #include <vector>
 #include <stdexcept>
 #include <sstream>
+#include <cstdlib>
 
 namespace fs = std::filesystem;
 
-enum class Kind { right, left, inc, dec, out, in, start, end };
+enum class Kind { move, add, out, in, start, end };
 
 enum class Stage { scan, parse, optimization, codegen, assembler, linker };
 
@@ -30,7 +31,20 @@ struct Error { int line, col; std::string msg; };
 
 enum class Action { compile, help, version };
 
+enum class Target { none, x86_64_windows, arm64_macos };
+
+constexpr Target hostTarget() {
+  #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    return Target::x86_64_windows;
+  #elif defined(__APPLE__) && defined(__aarch64__)
+    return Target::arm64_macos;
+  #else
+    return Target::none;
+  #endif
+}
 struct Options {
+  Target target = hostTarget();
+
   Action action = Action::compile;
 
   std::string inputFile = "";
@@ -51,6 +65,28 @@ struct Options {
   bool verbose = false;
   bool saveTemps = false;
   Eof eof = Eof::Unchanged;
+};
+
+class Backend {
+protected:
+  const Options& opts;
+
+public:
+  explicit Backend(const Options& o) : opts(o) {}
+  virtual ~Backend() = default;
+
+  virtual void header(std::ostream& out) = 0;
+  virtual void prologue(std::ostream& out) = 0;
+  virtual void epilogue(std::ostream& out) = 0;
+
+  virtual void move(std::ostream& out, int cells, int i) = 0;
+  virtual void add(std::ostream& out, int amount) = 0;
+  virtual void output(std::ostream& out) = 0;
+  virtual void input(std::ostream& out, int index) = 0;
+  virtual void loopStart(std::ostream& out, int index) = 0;
+  virtual void loopEnd(std::ostream& out, int startIndex) = 0;
+
+  virtual void runtime(std::ostream& out) = 0;
 };
 
 void compileError(const std::string& file, int line, int col, const std::string& msg) {
@@ -150,6 +186,18 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]) {
                     return std::unexpected("invalid value '" + value + "' for '--eof' (expected 0, -1 or unchanged)");
                   }
                 }
+              } else if (name == "target") {
+                if (value.empty()){
+                  return std::unexpected("missing value for '--target'");
+                } else {
+                  if (value == "x86_64-pc-windows-gnu") {
+                    opts.target = Target::x86_64_windows;
+                  } else if (value == "aarch64-apple-darwin") {
+                    opts.target = Target::arm64_macos;
+                  } else {
+                    return std::unexpected("invalid value '" + value + "' for '--target' (expected x86_64-pc-windows-gnu or aarch64-apple-darwin)");
+                  }
+                }
               } else {
                 return std::unexpected("unknown option '--" + flag_name + "'");
               }
@@ -234,6 +282,9 @@ std::expected<Options, std::string> parseArgs(int argc, char* argv[]) {
   if (opts.inputFile == opts.outputFile) {
     return std::unexpected("output file '" + opts.outputFile + "' is the input file");
   }
+  if (opts.target == Target::none) {
+    return std::unexpected("no default target for this platform; specify one with '--target='");
+  }
   return opts;
 }
 
@@ -255,16 +306,18 @@ std::vector<Token> scan(const std::string& code) {
     token.col = col;
     switch (code[i]) {
       case '>':
-        token.kind = Kind::right;
+        token.kind = Kind::move;
         break;
       case '<':
-        token.kind = Kind::left;
+        token.kind = Kind::move;
+        token.count = -1;
         break;
       case '+':
-        token.kind = Kind::inc;
+        token.kind = Kind::add;
         break;
       case '-':
-        token.kind = Kind::dec;
+        token.kind = Kind::add;
+        token.count = -1;
         break;
       case '.':
         token.kind = Kind::out;
@@ -319,249 +372,345 @@ std::vector<Token> optimize(const std::vector<Token>& code) {
     return tokens;
   }
   Token prev = code[0];
-  int count = 1;
+
   for (int i = 1; i < code.size(); i++) {
-    if (code[i].kind != prev.kind || prev.kind == Kind::start || prev.kind == Kind::end || prev.kind == Kind::out || prev.kind == Kind::in) {
-      prev.count = count;
-      tokens.push_back(prev);
-      prev = code[i];
-      count = 1;
+    if (code[i].kind == prev.kind && (code[i].kind == Kind::move || code[i].kind == Kind::add)) {
+      prev.count += code[i].count;
     } else {
-      count++;
+      if (prev.count != 0) tokens.push_back(prev);
+      prev = code[i];
     }
   }
-  prev.count = count;
-  tokens.push_back(prev);
+  if (prev.count != 0) tokens.push_back(prev);
   return tokens;
 }
 
-static std::string reserveDirective(int cellBits) {
-  switch (cellBits) {
-    case 8:  return "resb";
-    case 16: return "resw";
-    case 32: return "resd";
+class X86Win64Backend : public Backend {
+public:
+  explicit X86Win64Backend(const Options& o) : Backend(o) {}
+
+  void header(std::ostream& out) override {
+    out << "default rel\n\n";
+
+    out << "extern putchar\n"
+          "extern getchar\n"
+          "extern fflush\n";
+    if (opts.boundsCheck || opts.dynamicTape) {
+      out << "extern puts\n"
+            "extern exit\n";
+    }
+    if (opts.dynamicTape) {
+      out << "extern calloc\n"
+            "extern realloc\n"
+            "extern memset\n";
+    }
+    out << '\n';
+
+    out << "section .bss\n";
+    if (opts.dynamicTape) {
+      out << "tape_ptr:  resq 1\n"
+            "tape_size: resq 1\n";
+    } else {
+      out << "tape:  " << reserve() << ' ' << opts.tapeSize << '\n';
+    }
+    out << '\n';
+
+    if (opts.boundsCheck || opts.dynamicTape) {
+      out << "section .rdata\n";
+      if (opts.boundsCheck) out << "oob_msg: db \"tw: error: tape pointer out of bounds\", 0\n";
+      if (opts.dynamicTape) out << "alloc_msg: db \"tw: error: out of memory\", 0\n";
+    }
   }
-  return "resb";
-}
 
-static std::string sizeDirective(int cellBits) {
-  switch (cellBits) {
-    case 8:  return "byte";
-    case 16:  return "word";
-    case 32:  return "dword";
+  void prologue(std::ostream& out) override {
+    out << "section .text\n"
+           "global main\n"
+           "main:\n"
+           "push rbx\n"
+           "sub rsp, 32\n";
+    if (opts.dynamicTape) {
+      out << "mov ecx, " << opts.tapeSize << "\n"
+             "mov edx, " << (opts.cellBits / 8) << "\n"
+             "call calloc\n"
+             "cmp rax, 0\n"
+             "je alloc_error\n"
+             "mov [tape_ptr], rax\n"
+             "mov rbx, rax\n"
+             "mov rax, " << (long long)opts.tapeSize * (opts.cellBits / 8) << "\n"
+             "mov [tape_size], rax\n";
+    } else {
+      out << "lea rbx, [tape]\n";
+    }
   }
-  return "byte";
-}
 
-static std::string raxDirective(int cellBits) {
-  switch (cellBits) {
-    case 8:  return "al";
-    case 16:  return "ax";
-    case 32:  return "eax";
+  void epilogue(std::ostream& out) override {
+    out << "xor eax, eax\n"
+           "add rsp, 32\n"
+           "pop rbx\n"
+           "ret\n";
   }
-  return "al";
-}
 
-void emitHeader(std::ostream& out, const Options& opts) {
-  out << "default rel\n\n";
+  void move(std::ostream& out, int n, int i) override {
+    if (n == 0) return;
 
-  out << "extern putchar\n"
-         "extern getchar\n"
-         "extern fflush\n";
-  if (opts.boundsCheck || opts.dynamicTape) {
-    out << "extern puts\n"
-           "extern exit\n";
+    const long long maxImm = 2147483647;
+    long long bytes = std::llabs((long long)n) * bytesPerCell();
+    const char* op = (n > 0) ? "add" : "sub";
+
+    while (bytes > 0) {
+      long long chunk = std::min(bytes, maxImm);
+      out << op << " rbx, " << chunk << '\n';
+      bytes -= chunk;
+    }
+
+    if (n > 0 && opts.dynamicTape) {
+      out << "mov rax, rbx\n"
+            "sub rax, [tape_ptr]\n"
+            "cmp rax, [tape_size]\n"
+            "jb no_grow_" << i << "\n"
+            "call grow_tape\n"
+            "no_grow_" << i << ":\n";
+    }
+
+    if (opts.boundsCheck && (n < 0 || !opts.dynamicTape)) {
+      rangeCheck(out);
+    }
   }
-  if (opts.dynamicTape) {
-    out << "extern calloc\n"
-           "extern realloc\n"
-           "extern memset\n";
+
+  void add(std::ostream& out, int n) override {
+    long long m = 1LL << opts.cellBits;
+    long long amount = ((n % m) + m) % m;
+    if (amount == 0) return;
+
+    out << "add " << size() << " [rbx], " << amount << '\n';
   }
-  out << '\n';
 
-  out << "section .bss\n";
-  if (opts.dynamicTape) {
-    out << "tape_ptr:  resq 1\n"
-           "tape_size: resq 1\n";
-  } else {
-    out << "tape:  " << reserveDirective(opts.cellBits) << ' ' << opts.tapeSize << '\n';
+  void output(std::ostream& out) override {
+    out << ( opts.cellBits == 32 ? "mov" : "movzx" ) << " ecx, " << size() << " [rbx]\n"
+           "call putchar\n";
   }
-  out << '\n';
 
-  if (opts.boundsCheck || opts.dynamicTape) {
-    out << "section .rdata\n";
-    if (opts.boundsCheck) out << "oob_msg: db \"tw: error: tape pointer out of bounds\", 0\n";
-    if (opts.dynamicTape) out << "alloc_msg: db \"tw: error: out of memory\", 0\n";
-  }
-}
-
-void emitPrologue(std::ostream& out, const Options& opts) {
-  out << "section .text\n"
-         "global main\n"
-         "main:\n"
-         "push rbx\n"
-         "sub rsp, 32\n";
-  if (opts.dynamicTape) {
-    out << "mov ecx, " << opts.tapeSize << "\n"
-           "mov edx, " << (opts.cellBits / 8) << "\n"
-           "call calloc\n"
-           "cmp rax, 0\n"
-           "je alloc_error\n"
-           "mov [tape_ptr], rax\n"
-           "mov rbx, rax\n"
-           "mov rax, " << (long long)opts.tapeSize * (opts.cellBits / 8) << "\n"
-           "mov [tape_size], rax\n";
-  } else {
-    out << "lea rbx, [tape]\n";
-  }
-}
-
-void emitRangeCheck(std::ostream& out, const Options& opts) {
-  if (opts.dynamicTape) {
-    out << "cmp rbx, [tape_ptr]\n"
-           "jb bounds_error\n";
-  } else {
-    out << "lea rax, [tape]\n"
-           "mov rcx, rbx\n"
-           "sub rcx, rax\n"
-           "cmp rcx, " << (long long)opts.tapeSize * (opts.cellBits / 8) << "\n"
-           "jae bounds_error\n";
-  }
-}
-
-void emitEpilogue(std::ostream& out){
-  out << "xor eax, eax\n"
-         "add rsp, 32\n"
-         "pop rbx\n"
-         "ret\n";
-}
-
-void emitBoundsError(std::ostream& out){
-  out << "bounds_error:\n"
-         "lea rcx, [oob_msg]\n"
-         "call puts\n"
-         "mov ecx, 1\n"
-         "call exit\n";
-}
-
-void emitAllocError(std::ostream& out){
-  out << "alloc_error:\n"
-         "lea rcx, [alloc_msg]\n"
-         "call puts\n"
-         "mov ecx, 1\n"
-         "call exit\n";
-}
-
-void emitGrowTape(std::ostream& out, const Options& opts){
-  out << "grow_tape:\n"
-         "push rsi\n"
-         "push rdi\n"
-         "sub rsp, 40\n"
-         "mov rsi, rbx\n"
-         "sub rsi, [tape_ptr]\n"
-         "mov rdi, [tape_size]\n"
-         "lea rdx, [rdi*2]\n"
-         "lea rax, [rsi + " << opts.cellBits / 8 << "]\n"
-         "cmp rdx, rax\n"
-         "cmovb rdx, rax\n"
-         "mov [tape_size], rdx\n"
-         "mov rcx, [tape_ptr]\n"
-         "call realloc\n"
-         "cmp rax, 0\n"
-         "je alloc_error\n"
-         "mov [tape_ptr], rax\n"
-         "lea rcx, [rax + rdi]\n"
-         "xor edx, edx\n"
-         "mov r8, [tape_size]\n"
-         "sub r8, rdi\n"
-         "call memset\n"
-         "mov rbx, [tape_ptr]\n"
-         "add rbx, rsi\n"
-         "add rsp, 40\n"
-         "pop rdi\n"
-         "pop rsi\n"
-         "ret\n";
-}
-
-void codegen(std::ostream& out, const std::vector<Token>& code, const Options& opts) {
-  std::string size = sizeDirective(opts.cellBits);
-  std::string reg  = raxDirective(opts.cellBits);
-
-  emitHeader(out, opts);
-  emitPrologue(out, opts);
-
-  for (int i = 0; i < code.size(); i++) {
-    switch (code[i].kind) {
-      case Kind::right:
-        out << "add rbx, " << code[i].count * (opts.cellBits / 8) << '\n';
-        if (opts.dynamicTape){
-          out << "mov rax, rbx\n"
-                 "sub rax, [tape_ptr]\n"
-                 "cmp rax, [tape_size]\n"
-                 "jb no_grow_" << i << "\n"
-                 "call grow_tape\n"
-                 "no_grow_" << i << ":\n";
-        }
-        if (opts.boundsCheck && !opts.dynamicTape) emitRangeCheck(out, opts);
+  void input(std::ostream& out, int i) override {
+    out << "xor ecx, ecx\n"
+           "call fflush\n"
+           "call getchar\n";
+    switch (opts.eof) {
+      case Eof::Unchanged:
+        out << "cmp eax, -1\n"
+               "je in_skip_" << i << "\n"
+               "mov " << size() << " [rbx], " << reg() << "\n"
+               "in_skip_" << i << ":\n";
         break;
-      case Kind::left:
-        out << "sub rbx, " << code[i].count * (opts.cellBits / 8) << '\n';
-        if (opts.boundsCheck) emitRangeCheck(out, opts);
+      case Eof::Zero:
+        out << "cmp eax, -1\n"
+               "jne in_ok_" << i << "\n"
+               "xor eax, eax\n"
+               "in_ok_" << i << ":\n"
+               "mov " << size() << " [rbx], " << reg() << "\n";
         break;
-      case Kind::inc:
-        out << "add " << size << " [rbx], " << code[i].count % (1LL << opts.cellBits) << '\n';
-        break;
-      case Kind::dec:
-        out << "sub " << size << " [rbx], " << code[i].count % (1LL << opts.cellBits) << '\n';
-        break;
-      case Kind::out:
-        out << ( opts.cellBits == 32 ? "mov" : "movzx" ) << " ecx, " << size << " [rbx]\n"
-               "call putchar\n";
-        break;
-      case Kind::in:
-        out << "xor ecx, ecx\n"
-               "call fflush\n"
-               "call getchar\n";
-        switch (opts.eof) {
-          case Eof::Unchanged:
-            out << "cmp eax, -1\n"
-                   "je in_skip_" << i << "\n"
-                   "mov " << size << " [rbx], " << reg << "\n"
-                   "in_skip_" << i << ":\n";
-            break;
-          case Eof::Zero:
-            out << "cmp eax, -1\n"
-                   "jne in_ok_" << i << "\n"
-                   "xor eax, eax\n"
-                   "in_ok_" << i << ":\n"
-                   "mov " << size << " [rbx], " << reg << "\n";
-            break;
-          case Eof::MinusOne:
-            out << "mov " << size << " [rbx], " << reg << "\n";
-            break;
-        }
-        break;
-      case Kind::start:
-        out << "cmp " << size << " [rbx], 0\n"
-               "je End" << i << "\n"
-               "Start" << i << ":\n";
-        break;
-      case Kind::end:
-        out << "cmp " << size << " [rbx], 0\n"
-               "jne Start" << code[i].partner << "\n"
-               "End" << code[i].partner << ":\n";
-        break;
-      default:
+      case Eof::MinusOne:
+        out << "mov " << size() << " [rbx], " << reg() << "\n";
         break;
     }
   }
 
-  emitEpilogue(out);
-  if (opts.dynamicTape) {
-    emitGrowTape(out, opts);
-    emitAllocError(out);
+  void loopStart(std::ostream& out, int i) override {
+    out << "cmp " << size() << " [rbx], 0\n"
+           "je End" << i << "\n"
+           "Start" << i << ":\n";
   }
-  if (opts.boundsCheck) emitBoundsError(out);
+
+  void loopEnd(std::ostream& out, int start) override {
+    out << "cmp " << size() << " [rbx], 0\n"
+           "jne Start" << start << "\n"
+           "End" << start << ":\n";
+  }
+
+  void runtime(std::ostream& out) override {
+    if (opts.dynamicTape) {
+      growTape(out);
+      out << "alloc_error:\n"
+             "lea rcx, [alloc_msg]\n"
+             "call puts\n"
+             "mov ecx, 1\n"
+             "call exit\n";
+    }
+    if (opts.boundsCheck) {
+      out << "bounds_error:\n"
+             "lea rcx, [oob_msg]\n"
+             "call puts\n"
+             "mov ecx, 1\n"
+             "call exit\n";
+    }
+  }
+
+private:
+  int bytesPerCell() const {
+    return opts.cellBits / 8;
+  }
+
+  std::string size() const {
+    switch (opts.cellBits) {
+      case 8:  return "byte";
+      case 16:  return "word";
+      case 32:  return "dword";
+    }
+    return "byte";
+  }
+
+  std::string reg() const {
+    switch (opts.cellBits) {
+      case 8:  return "al";
+      case 16:  return "ax";
+      case 32:  return "eax";
+    }
+    return "al";
+  }
+
+  std::string reserve() const {
+    switch (opts.cellBits) {
+      case 8:  return "resb";
+      case 16: return "resw";
+      case 32: return "resd";
+    }
+    return "resb";
+  }
+
+  void rangeCheck(std::ostream& out) const {
+    if (opts.dynamicTape) {
+      out << "cmp rbx, [tape_ptr]\n"
+             "jb bounds_error\n";
+    } else {
+      out << "lea rax, [tape]\n"
+             "mov rcx, rbx\n"
+             "sub rcx, rax\n"
+             "cmp rcx, " << (long long)opts.tapeSize * (opts.cellBits / 8) << "\n"
+             "jae bounds_error\n";
+    }
+  }
+
+  void growTape(std::ostream& out) const {
+    out << "grow_tape:\n"
+           "push rsi\n"
+           "push rdi\n"
+           "sub rsp, 40\n"
+           "mov rsi, rbx\n"
+           "sub rsi, [tape_ptr]\n"
+           "mov rdi, [tape_size]\n"
+           "lea rdx, [rdi*2]\n"
+           "lea rax, [rsi + " << opts.cellBits / 8 << "]\n"
+           "cmp rdx, rax\n"
+           "cmovb rdx, rax\n"
+           "mov [tape_size], rdx\n"
+           "mov rcx, [tape_ptr]\n"
+           "call realloc\n"
+           "cmp rax, 0\n"
+           "je alloc_error\n"
+           "mov [tape_ptr], rax\n"
+           "lea rcx, [rax + rdi]\n"
+           "xor edx, edx\n"
+           "mov r8, [tape_size]\n"
+           "sub r8, rdi\n"
+           "call memset\n"
+           "mov rbx, [tape_ptr]\n"
+           "add rbx, rsi\n"
+           "add rsp, 40\n"
+           "pop rdi\n"
+           "pop rsi\n"
+           "ret\n";
+  }
+};
+
+class Arm64MacBackend : public Backend {
+public:
+  explicit Arm64MacBackend(const Options& o) : Backend(o) {}
+
+  void header(std::ostream& out) override {
+    if (opts.dynamicTape) {
+      out << ".zerofill __DATA,__bss,tape_ptr,8,3\n"
+            ".zerofill __DATA,__bss,tape_size,8,3\n";
+    } else {
+      out << ".zerofill __DATA,__bss,tape," << (long long)opts.tapeSize * bytesPerCell() << "," << alignExponent() << "\n";
+    }
+
+    if (opts.boundsCheck || opts.dynamicTape) {
+      out << "\n.section __TEXT,__cstring\n";
+      if (opts.boundsCheck) out << "oob_msg: .asciz \"tw: error: tape pointer out of bounds\"\n";
+      if (opts.dynamicTape) out << "alloc_msg: .asciz \"tw: error: out of memory\"\n";
+    }
+    out << '\n';
+  }
+
+  void prologue(std::ostream& out) override {
+    out << "section .text\n"
+           "global main\n"
+           "main:\n"
+           "stp x29, x30, [sp, #-32]!\n"
+           "str x19, [sp, #16]\n"
+           "mov x29, sp\n";
+    if (opts.dynamicTape) {
+      out << "mov x0, #" << opts.tapeSize << "\n"
+             "mov x1, #" << (opts.cellBits / 8) << "\n"
+             "bl _calloc\n"
+             "cbz x0, alloc_error\n"
+             "adrp x9, tape_ptr@PAGE\n"
+             "str x0, [x9, tape_ptr@PAGEOFF]\n"
+             "mov x19, x0\n"
+             "mov x10, #" << (long long)opts.tapeSize * bytesPerCell()  << "\n"
+             "adrp x9, tape_size@PAGE\n"
+             "str x0, [x9, tape_ptr@PAGEOFF]\n";
+    } else {
+      out << "adrp x19, tape@PAGE\n"
+             "add x19, x19, tape@PAGEOFF\n";
+    }
+  }
+
+  void epilogue(std::ostream& out) override {
+    out << "mov w0, #0\n"
+           "ldr x19, [sp, #16]\n"
+           "ldp x29, x30, [sp], #32\n"
+           "ret\n";
+  }
+
+private:
+  int alignExponent() const {
+    switch (opts.cellBits) {
+      case 8: return 0;
+      case 16: return 1;
+      case 32: return 2;
+      default: return 0;
+    }
+  }
+
+  int bytesPerCell() const {
+    return opts.cellBits / 8;
+  }
+};
+
+void codegen(std::ostream& out, const std::vector<Token>& code, Backend& be) {
+  be.header(out);
+  be.prologue(out);
+  for (int i = 0; i < code.size(); i++) {
+    const Token& t = code[i];
+    switch (t.kind) {
+      case Kind::move:  be.move(out, t.count, i);    break;
+      case Kind::add:   be.add(out, t.count);        break;
+      case Kind::out:   be.output(out);              break;
+      case Kind::in:    be.input(out, i);            break;
+      case Kind::start: be.loopStart(out, i);        break;
+      case Kind::end:   be.loopEnd(out, t.partner);  break;
+    }
+  }
+  be.epilogue(out);
+  be.runtime(out);
+}
+
+std::unique_ptr<Backend> makeBackend(const Options& opts) {
+  switch (opts.target) {
+    case Target::x86_64_windows:  return std::make_unique<X86Win64Backend>(opts);
+    // case Target::arm64_macos:     return ...;
+    default:                      return nullptr;
+  }
 }
 
 int main(int argc, char* argv[]) {
@@ -622,8 +771,13 @@ int main(int argc, char* argv[]) {
     parse(tokens);
   }
 
+  auto backend = makeBackend(*opts);
+  if (!backend) {
+    std::cerr << "tw: error: target not implemented yet\n";
+    return 1;
+  }
   std::ostringstream oss;
-  codegen(oss, tokens, *opts);
+  codegen(oss, tokens, *backend);
 
   std::string stem = (path == "-") ? "a" : fs::path(path).stem().string();
   const std::string& out = opts->outputFile;
